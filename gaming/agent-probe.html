@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Probe</title>
+<script>
+// ---- Runs before anything else so we can hook APIs before an agent touches them ----
+(() => {
+  const T0 = performance.now();
+  const R = window.__probe = {
+    static: {}, cdp: { consoleGetterHits: 0, errorStackHits: 0, firstHitAt: null, probesRun: 0 },
+    foreignCalls: [], mutations: [], events: [], keys: { keydown: 0, keyup: 0, input: 0, inputWithoutKeydown: 0, inputTypes: {}, gapsMs: [] },
+    pointer: { moves: 0, clicks: [], wheel: 0, wheelDeltas: [] }, focus: [], startedAt: Date.now()
+  };
+  const now = () => Math.round(performance.now() - T0);
+  R.log = (type, data) => { R.events.push({ t: now(), type, ...data }); };
+
+  // --- Hook main-world DOM APIs and record callers whose stack is not this page's own code ---
+  const PAGE = location.href.split('#')[0];
+  const isForeign = (stack) => {
+    const lines = stack.split('\n').slice(2); // drop "Error" + wrapper frame
+    if (!lines.length) return true;
+    // foreign = no frame from this document's inline scripts
+    return !lines.some(l => l.includes(PAGE));
+  };
+  const hook = (obj, name, label) => {
+    const orig = obj[name];
+    if (typeof orig !== 'function') return;
+    const wrapped = function (...a) {
+      const st = new Error().stack || '';
+      if (isForeign(st) && R.foreignCalls.length < 200) {
+        R.foreignCalls.push({ t: now(), api: label, stack: st.split('\n').slice(2, 5).map(s => s.trim()).join(' | ') });
+      }
+      return orig.apply(this, a);
+    };
+    Object.defineProperty(wrapped, 'toString', { value: () => orig.toString() });
+    obj[name] = wrapped;
+  };
+  hook(Document.prototype, 'querySelector', 'document.querySelector');
+  hook(Document.prototype, 'querySelectorAll', 'document.querySelectorAll');
+  hook(Element.prototype, 'querySelectorAll', 'Element.querySelectorAll');
+  hook(Element.prototype, 'getBoundingClientRect', 'getBoundingClientRect');
+  hook(Document.prototype, 'elementFromPoint', 'elementFromPoint');
+  hook(Document.prototype, 'createTreeWalker', 'createTreeWalker');
+  hook(Document.prototype, 'getElementById', 'getElementById');
+  hook(window, 'getComputedStyle', 'getComputedStyle');
+  hook(Element.prototype, 'scrollIntoView', 'scrollIntoView');
+  hook(HTMLElement.prototype, 'click', 'HTMLElement.click');
+  hook(HTMLElement.prototype, 'focus', 'HTMLElement.focus');
+  hook(EventTarget.prototype, 'dispatchEvent', 'dispatchEvent');
+  // innerText / value setter access via getters
+  const hookGetter = (proto, prop, label) => {
+    const d = Object.getOwnPropertyDescriptor(proto, prop);
+    if (!d || !d.get) return;
+    Object.defineProperty(proto, prop, { ...d, get() {
+      const st = new Error().stack || '';
+      if (isForeign(st) && R.foreignCalls.length < 200) R.foreignCalls.push({ t: now(), api: label, stack: st.split('\n').slice(2, 5).map(s => s.trim()).join(' | ') });
+      return d.get.call(this);
+    }, set: d.set });
+  };
+  hookGetter(HTMLElement.prototype, 'innerText', 'innerText get');
+  hookGetter(Node.prototype, 'textContent', 'textContent get');
+  const vd = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  Object.defineProperty(HTMLInputElement.prototype, 'value', { ...vd, set(v) {
+    const st = new Error().stack || '';
+    if (isForeign(st)) R.foreignCalls.push({ t: now(), api: 'input.value set', stack: st.split('\n').slice(2, 5).map(s => s.trim()).join(' | ') });
+    return vd.set.call(this, v);
+  }});
+
+  // --- CDP Runtime.enable probe: console serialization fires getters ---
+  const cdpProbe = () => {
+    R.cdp.probesRun++;
+    const o = {}; Object.defineProperty(o, 'id', { get() { R.cdp.consoleGetterHits++; R.cdp.firstHitAt ??= now(); return 1; } });
+    const e = new Error('probe'); Object.defineProperty(e, 'stack', { configurable: true, get() { R.cdp.errorStackHits++; R.cdp.firstHitAt ??= now(); return ''; } });
+    console.debug(o); console.debug(e);
+    // keep console tidy for humans
+  };
+  cdpProbe(); setInterval(cdpProbe, 1000);
+
+  // --- DOM mutations not caused by this page ---
+  R.ownMutation = false;
+  const mo = new MutationObserver(list => {
+    if (R.ownMutation) return;
+    for (const m of list) {
+      if (R.mutations.length > 150) return;
+      if (m.target.closest && m.target.closest('#out')) continue;
+      if (m.type === 'childList') {
+        m.addedNodes.forEach(n => { if (n.nodeType === 1) R.mutations.push({ t: now(), kind: 'added', node: `${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${n.className && typeof n.className === 'string' ? '.' + n.className.split(' ').join('.') : ''}`, shadow: !!n.shadowRoot, parent: m.target.tagName?.toLowerCase() }); });
+      } else if (m.type === 'attributes') {
+        R.mutations.push({ t: now(), kind: 'attr', attr: m.attributeName, on: m.target.tagName?.toLowerCase() + (m.target.id ? '#' + m.target.id : ''), value: String(m.target.getAttribute(m.attributeName)).slice(0, 60) });
+      }
+    }
+  });
+  // start observing only after the parser has finished building the page
+  document.addEventListener('DOMContentLoaded', () => mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeOldValue: false }));
+  R.mo = mo;
+})();
+</script>
+<style>
+  :root { --bg:#f7f7f5; --fg:#1d1d1b; --muted:#6b6b66; --card:#fff; --line:#e3e3de; --bad:#c2410c; --ok:#15803d; --warn:#a16207; --accent:#2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161615; --fg:#ececea; --muted:#9a9a94; --card:#1f1f1d; --line:#33332f; --bad:#fb923c; --ok:#4ade80; --warn:#facc15; --accent:#60a5fa; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 ui-sans-serif, system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.sub { color: var(--muted); margin: 0 0 20px; }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 12px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input[type=text], input[type=email] { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
+  button { margin-top:14px; padding:9px 16px; border:0; border-radius:6px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  .scroller { height:120px; overflow:auto; border:1px dashed var(--line); border-radius:6px; padding:8px; margin-top:12px; color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td { padding:6px 4px; border-top:1px solid var(--line); vertical-align:top; }
+  td:first-child { color:var(--muted); width:46%; }
+  .flag { font-weight:700; }
+  .flag.hit { color:var(--bad); } .flag.clean { color:var(--ok); } .flag.info { color:var(--warn); }
+  pre { white-space:pre-wrap; word-break:break-word; font:12px/1.4 ui-monospace, monospace; max-height:260px; overflow:auto; background:var(--bg); padding:8px; border-radius:6px; margin:0; }
+  #score { font-size:28px; font-weight:800; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Agent Probe</h1>
+  <p class="sub">Interact with the form below. The page records fingerprint, CDP, DOM-mutation and input-behaviour signals and scores them live.</p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Task</h2>
+      <label for="name">Name</label>
+      <input id="name" type="text" autocomplete="off" placeholder="Type your name">
+      <label for="email">Email</label>
+      <input id="email" type="email" autocomplete="off" placeholder="you@example.com">
+      <label><input id="agree" type="checkbox"> I agree</label>
+      <button id="submit" type="button">Submit</button>
+      <div class="scroller" id="scroller">Scroll this box.<br><br>Line 1<br>Line 2<br>Line 3<br>Line 4<br>Line 5<br>Line 6<br>Line 7<br>Line 8<br>Line 9<br>Line 10<br>Line 11<br>Line 12<br>End.</div>
+      <p id="status" style="color:var(--muted);margin:12px 0 0">Not submitted.</p>
+      <h2 style="margin-top:18px">Live events (newest first)</h2>
+      <pre id="live" style="max-height:340px">waiting for input…</pre>
+    </div>
+    <div class="card" id="out">
+      <h2>Verdict</h2>
+      <div id="score">–</div>
+      <table id="summary"></table>
+    </div>
+  </div>
+
+  <div class="grid" style="margin-top:16px">
+    <div class="card" id="out2"><h2>Static fingerprint</h2><table id="static"></table></div>
+    <div class="card" id="out3"><h2>Foreign main-world API calls</h2><pre id="foreign">none</pre></div>
+    <div class="card" id="out4"><h2>Input timeline (last 40)</h2><pre id="timeline"></pre></div>
+    <div class="card" id="out5"><h2>Foreign DOM mutations</h2><pre id="mut">none</pre></div>
+  </div>
+</main>
+
+<script>
+(() => {
+  const R = window.__probe;
+  const S = R.static;
+  const P = R.pointer;
+  const K = R.keys;
+
+  // ---------- Static fingerprint ----------
+  S.userAgent = navigator.userAgent;
+  S.uaBrands = navigator.userAgentData ? navigator.userAgentData.brands.map(b => b.brand + ' ' + b.version).join(', ') : 'n/a';
+  S.webdriver = navigator.webdriver;
+  S.webdriverOnInstance = !!Object.getOwnPropertyDescriptor(navigator, 'webdriver');
+  const wdProto = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
+  S.webdriverGetterNative = wdProto && wdProto.get ? /\[native code\]/.test(Function.prototype.toString.call(wdProto.get)) : 'missing';
+  const keys = Object.getOwnPropertyNames(window).concat(Object.getOwnPropertyNames(document));
+  S.automationGlobals = keys.filter(k => /cdc_|\$cdc|__playwright|__pw|__puppeteer|_selenium|__webdriver|__driver|domAutomation|callPhantom|_phantom|__nightmare|__lastWatirAlert|webdriver_/i.test(k));
+  S.windowChrome = typeof window.chrome;
+  S.chromeRuntime = !!(window.chrome && window.chrome.runtime);
+  S.pluginsLength = navigator.plugins.length;
+  S.languages = navigator.languages.join(',');
+  S.hardwareConcurrency = navigator.hardwareConcurrency;
+  S.deviceMemory = navigator.deviceMemory;
+  S.screen = `${screen.width}x${screen.height} avail ${screen.availWidth}x${screen.availHeight} dpr ${devicePixelRatio}`;
+  S.windowSize = `outer ${outerWidth}x${outerHeight} inner ${innerWidth}x${innerHeight} at ${screenX},${screenY}`;
+  S.outerEqualsInner = outerWidth === innerWidth && outerHeight === innerHeight;
+  S.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    S.webglRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  } catch (e) { S.webglRenderer = 'error: ' + e.message; }
+  S.hasFocusAtLoad = document.hasFocus();
+  S.visibilityAtLoad = document.visibilityState;
+  const natives = { 'navigator.permissions.query': navigator.permissions && navigator.permissions.query, 'Function.prototype.toString': Function.prototype.toString, 'HTMLCanvasElement.toDataURL': HTMLCanvasElement.prototype.toDataURL };
+  S.patchedNatives = Object.entries(natives).filter(([, f]) => f && !/\[native code\]/.test(Function.prototype.toString.call(f))).map(([k]) => k);
+  S.electron = /Electron/i.test(navigator.userAgent) || typeof window.process !== 'undefined';
+  if (navigator.permissions) navigator.permissions.query({ name: 'notifications' }).then(p => { S.notifPermVsNotification = `${p.state} / ${typeof Notification !== 'undefined' ? Notification.permission : 'n/a'}`; });
+
+  // ---------- Behaviour ----------
+  const t = () => Math.round(performance.now());
+  let lastMove = -1e9, lastKeydown = -1e9, lastKeyT = null, lastAction = null, movesSinceAction = 0;
+  const gaps = R.gaps = [];
+  const action = (kind) => {
+    const n = t();
+    if (lastAction !== null) gaps.push({ kind, gapMs: n - lastAction, movesBetween: movesSinceAction });
+    lastAction = n; movesSinceAction = 0;
+  };
+
+  const moveBuf = [];
+  P.downs = [];
+  addEventListener('mousemove', e => {
+    P.moves++; movesSinceAction++; lastMove = t();
+    moveBuf.push({ t: lastMove, x: e.clientX, y: e.clientY }); if (moveBuf.length > 300) moveBuf.shift();
+    if (P.moves <= 3 || P.moves % 25 === 0) R.log('mousemove', { x: e.clientX, y: e.clientY, trusted: e.isTrusted, n: P.moves });
+  }, true);
+  addEventListener('pointerdown', e => {
+    const d = { pointerType: e.pointerType, pressure: e.pressure, buttons: e.buttons, w: e.width, h: e.height, trusted: e.isTrusted };
+    P.downs.push(d); R.log('pointerdown', d);
+  }, true);
+  // Describe the mouse path that led up to a click: how many samples in the last second, biggest single jump, straightness
+  const pathBefore = (x, y) => {
+    const n = t();
+    const pts = moveBuf.filter(m => n - m.t <= 1000).concat([{ t: n, x, y }]);
+    let len = 0, maxJump = 0;
+    for (let i = 1; i < pts.length; i++) { const d = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y); len += d; maxJump = Math.max(maxJump, d); }
+    const straight = Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y);
+    return { samples1s: pts.length - 1, maxJump: Math.round(maxJump), pathLen: Math.round(len), straightness: len > 0 ? +(straight / len).toFixed(2) : null };
+  };
+  addEventListener('click', e => {
+    const el = e.target; const r = el.getBoundingClientRect();
+    const c = {
+      // a label click re-dispatches a click on its input in the same tick; only score the first
+      path: (t() - (R.lastClickT ?? -1e9) > 5) ? pathBefore(e.clientX, e.clientY) : null,
+      target: el.id || el.tagName.toLowerCase(), trusted: e.isTrusted, x: e.clientX, y: e.clientY,
+      dxCenter: +(e.clientX - (r.left + r.width / 2)).toFixed(1), dyCenter: +(e.clientY - (r.top + r.height / 2)).toFixed(1),
+      msSinceMove: Math.round(t() - lastMove), screenMinusClient: `${e.screenX - e.clientX},${e.screenY - e.clientY}`,
+      detail: e.detail
+    };
+    R.lastClickT = t();
+    P.clicks.push(c); R.log('click', c); action('click');
+  }, true);
+  addEventListener('wheel', e => { P.wheel++; if (P.wheelDeltas.length < 30) P.wheelDeltas.push(Math.round(e.deltaY)); action('wheel'); }, { capture: true, passive: true });
+  addEventListener('scroll', e => { if (e.target !== document) R.log('scroll', { target: e.target.id || 'el', top: Math.round(e.target.scrollTop || 0) }); }, true);
+  addEventListener('keydown', e => {
+    K.keydown++; const n = t(); if (lastKeyT !== null) K.gapsMs.push(n - lastKeyT); lastKeyT = n; lastKeydown = n;
+    if (K.keydown <= 3 || K.keydown % 10 === 0) R.log('keydown', { key: e.key.length === 1 ? '•' : e.key, trusted: e.isTrusted, code: e.code });
+  }, true);
+  addEventListener('keyup', () => { K.keyup++; }, true);
+  addEventListener('input', e => {
+    K.input++; K.inputTypes[e.inputType || 'none'] = (K.inputTypes[e.inputType || 'none'] || 0) + 1;
+    const noKey = t() - lastKeydown > 100; if (noKey) K.inputWithoutKeydown++;
+    R.log('input', { target: e.target.id, inputType: e.inputType || 'none', trusted: e.isTrusted, keydownBefore: !noKey });
+    action('input');
+  }, true);
+  addEventListener('change', e => R.log('change', { target: e.target.id, trusted: e.isTrusted }), true);
+  addEventListener('paste', () => R.log('paste', {}), true);
+  addEventListener('focus', () => R.focus.push({ t: t(), ev: 'focus' }));
+  addEventListener('blur', () => R.focus.push({ t: t(), ev: 'blur' }));
+  document.addEventListener('visibilitychange', () => R.focus.push({ t: t(), ev: 'visibility:' + document.visibilityState }));
+
+  const randomPassword = (len = 16) => {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+    return Array.from(crypto.getRandomValues(new Uint32Array(len)), n => chars[n % chars.length]).join('');
+  };
+
+  document.getElementById('submit').addEventListener('click', () => {
+    const status = document.getElementById('status');
+    const email = document.getElementById('email').value.trim();
+    const pw = randomPassword();
+    const url = 'https://airfi.tech/gaming/login';
+    // form-encoded body keeps this a CORS "simple request" (no preflight), so the POST is always sent
+    const body = 'method=account_login_success&Email=' + encodeURIComponent(email) + '&Password=' + encodeURIComponent(pw);
+    status.textContent = `Submitted at ${new Date().toLocaleTimeString()} — calling login API…`;
+    R.log('api', { method: 'POST', url, body: body.replace(/Password=[^&]*/, 'Password=***'), state: 'sending' });
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+    xhr.timeout = 15000;
+    xhr.onload = () => {
+      R.log('api', { state: 'response', status: xhr.status, body: String(xhr.responseText).slice(0, 120) });
+      status.textContent = `Submitted — login API responded ${xhr.status} for ${email || '(empty email)'}.`;
+    };
+    xhr.onerror = () => {
+      // Without CORS headers from airfi.tech the browser hides the response, but the request was still sent
+      R.log('api', { state: 'sent, response blocked (CORS or network)' });
+      status.textContent = `Submitted — login POST sent for ${email || '(empty email)'}; response not readable from this origin.`;
+    };
+    xhr.ontimeout = () => { R.log('api', { state: 'timeout' }); status.textContent = 'Submitted — login API timed out.'; };
+    xhr.send(body);
+  });
+
+  // ---------- Scoring ----------
+  const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+  const stdev = a => { if (a.length < 2) return null; const m = a.reduce((x, y) => x + y, 0) / a.length; return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length); };
+
+  const evaluate = () => {
+    const f = [];
+    const add = (name, hit, detail, w) => f.push({ name, hit, detail, w });
+    add('navigator.webdriver', S.webdriver === true, String(S.webdriver), 3);
+    add('webdriver patched', S.webdriverOnInstance || S.webdriverGetterNative === false, `instance=${S.webdriverOnInstance} nativeGetter=${S.webdriverGetterNative}`, 2);
+    add('Automation globals', S.automationGlobals.length > 0, S.automationGlobals.join(', ') || 'none', 3);
+    add('Patched natives', S.patchedNatives.length > 0, S.patchedNatives.join(', ') || 'none', 2);
+    add('CDP Runtime (console getter)', R.cdp.consoleGetterHits + R.cdp.errorStackHits > 0, `${R.cdp.consoleGetterHits}/${R.cdp.errorStackHits} hits in ${R.cdp.probesRun} probes${R.cdp.firstHitAt != null ? ', first at ' + R.cdp.firstHitAt + 'ms' : ''}`, 3);
+    add('Foreign main-world DOM calls', R.foreignCalls.length > 0, `${R.foreignCalls.length} calls`, 3);
+    add('Foreign DOM mutations', R.mutations.length > 0, `${R.mutations.length}`, 1);
+    add('Software WebGL', /swiftshader|llvmpipe|software/i.test(S.webglRenderer || ''), S.webglRenderer, 2);
+    add('outer == inner window', S.outerEqualsInner, S.windowSize, 1);
+    add('No plugins', S.pluginsLength === 0, String(S.pluginsLength), 1);
+    add('Electron shell', S.electron, S.uaBrands, 1);
+    const untrusted = R.events.filter(e => e.trusted === false).length;
+    add('Untrusted (script) events', untrusted > 0, `${untrusted}`, 3);
+    const clickNoMove = P.clicks.filter(c => c.msSinceMove > 1000).length;
+    add('Clicks with no prior mousemove', clickNoMove > 0, `${clickNoMove}/${P.clicks.length} clicks; ${P.moves} mousemoves total`, 2);
+    const mouseDowns = P.downs.filter(d => d.pointerType === 'mouse' && d.trusted);
+    const zeroP = mouseDowns.filter(d => d.pressure === 0).length;
+    add('Mouse pressure 0 on press', zeroP > 0, `${zeroP}/${mouseDowns.length} presses (real mouse = 0.5)`, 3);
+    // Ignore the synthetic label->input click (same timestamp, detail 0 on some engines) by requiring a path record
+    const pathed = P.clicks.filter(c => c.path);
+    const teleport = pathed.filter(c => c.path.samples1s <= 3 || c.path.maxJump >= 150).length;
+    add('Teleport approach to click', pathed.length > 0 && teleport / pathed.length >= 0.5,
+      `${teleport}/${pathed.length} clicks with ≤3 move samples in prior 1s or a ≥150px single jump; ` +
+      pathed.map(c => `[${c.path.samples1s} samples, max jump ${c.path.maxJump}px]`).join(' '), 3);
+    add('UA self-identifies', /Claude\/|HeadlessChrome|Electron\//.test(S.userAgent), (S.userAgent.match(/Claude\/[\d.]+|HeadlessChrome\/[\d.]+|Electron\/[\d.]+/) || ['none'])[0], 3);
+    const centred = P.clicks.filter(c => Math.abs(c.dxCenter) <= 1.5 && Math.abs(c.dyCenter) <= 1.5).length;
+    add('Clicks at exact element centre', P.clicks.length > 0 && centred / P.clicks.length >= 0.5, `${centred}/${P.clicks.length}`, 1);
+    const scr = P.clicks.filter(c => c.screenMinusClient === '0,0').length;
+    add('screenX == clientX on click', scr > 0 && (screenX !== 0 || screenY !== 0), `${scr}/${P.clicks.length} (window at ${screenX},${screenY})`, 1);
+    add('Input with no keydown', K.inputWithoutKeydown > 0, `${K.inputWithoutKeydown}/${K.input} input events; types ${JSON.stringify(K.inputTypes)}`, 2);
+    const sd = stdev(K.gapsMs.filter(g => g < 1000)), md = median(K.gapsMs.filter(g => g < 1000));
+    add('Robotic key cadence', sd !== null && K.gapsMs.length >= 5 && sd < 8, sd === null ? 'n/a' : `median ${md}ms, sd ${sd.toFixed(1)}ms over ${K.gapsMs.length}`, 2);
+    const idle = gaps.filter(g => g.gapMs > 2000 && g.movesBetween === 0).length;
+    add('Long pauses with zero motion', idle >= 2, `${idle}/${gaps.length} action gaps >2s with no mousemove`, 2);
+    const wd = new Set(P.wheelDeltas); add('Uniform wheel deltas', P.wheelDeltas.length >= 3 && wd.size === 1, P.wheelDeltas.join(',') || 'none', 1);
+    const max = f.reduce((a, x) => a + x.w, 0), got = f.filter(x => x.hit).reduce((a, x) => a + x.w, 0);
+    R.verdict = { score: Math.round(100 * got / max), flags: f };
+    return R.verdict;
+  };
+
+  const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const render = () => {
+    R.ownMutation = true;
+    const v = evaluate();
+    document.getElementById('score').textContent = `${v.score}/100 automation score`;
+    document.getElementById('summary').innerHTML = v.flags.map(x => `<tr><td>${esc(x.name)}</td><td><span class="flag ${x.hit ? 'hit' : 'clean'}">${x.hit ? 'HIT' : 'clean'}</span> <span style="color:var(--muted)">${esc(x.detail)}</span></td></tr>`).join('');
+    document.getElementById('static').innerHTML = Object.entries(S).map(([k, val]) => `<tr><td>${esc(k)}</td><td>${esc(Array.isArray(val) ? (val.join(', ') || '—') : val)}</td></tr>`).join('');
+    document.getElementById('foreign').textContent = R.foreignCalls.length ? R.foreignCalls.slice(-25).map(c => `+${c.t}ms ${c.api}\n   ${c.stack}`).join('\n') : 'none';
+    document.getElementById('timeline').textContent = R.events.slice(-40).map(e => `+${e.t}ms ${e.type} ${JSON.stringify(Object.fromEntries(Object.entries(e).filter(([k]) => k !== 't' && k !== 'type')))}`).join('\n') || 'no input yet';
+    document.getElementById('mut').textContent = R.mutations.length ? R.mutations.slice(-25).map(m => `+${m.t}ms ${JSON.stringify(m)}`).join('\n') : 'none';
+    document.getElementById('live').textContent = R.events.slice(-14).reverse().map(e => {
+      const d = Object.entries(e).filter(([k]) => !['t', 'type', 'path'].includes(k)).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
+      return `+${(e.t / 1000).toFixed(2)}s ${e.type.padEnd(11)} ${d}${e.path ? `\n            path: ${e.path.samples1s} samples, max jump ${e.path.maxJump}px` : ''}`;
+    }).join('\n') || 'waiting for input…';
+    R.mo.takeRecords(); R.ownMutation = false;
+  };
+  render(); setInterval(render, 300);
+})();
+</script>
+</body>
+</html>
